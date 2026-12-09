@@ -4,8 +4,9 @@ const { readFileSync } = require('node:fs');
 const { createHmac } = require('node:crypto');
 const vm = require('node:vm');
 
-function load(secret) {
+function load(secret, fetchImpl = () => { throw Error("network forbidden"); }) {
   const handlers = {}; const calls = {ai:0, comments:0, schedules:0};
+  let sdkOptions;
   const app = {use(){}, get(){}, post(path,fn){handlers[path]=fn;}, listen(){throw Error('test opened listener');}};
   const express = Object.assign(() => app, {raw(){},json(){}});
   const logger = {info(){},warn(){},error(){}};
@@ -15,14 +16,14 @@ function load(secret) {
     winston: {createLogger:()=>logger, format:{combine(){},timestamp(){},json(){}},transports:{Console:class{}}},
     '@octokit/rest': {Octokit:class {constructor(){this.rest={issues:{async addLabels(){},async createComment(){calls.comments++;}}};}}},
     'node-cron': {schedule(){calls.schedules++;}},
-    openai: class {constructor(){this.chat={completions:{async create(){calls.ai++; return {choices:[{message:{content:JSON.stringify({label:'bug',dupe:'None',draft:'Fixture response'})}}]};}}};}},
+    openai: class {constructor(options){sdkOptions=options;this.chat={completions:{async create(){calls.ai++; return {choices:[{message:{content:JSON.stringify({label:'bug',dupe:'None',draft:'Fixture response'})}}]};}}};}},
     stripe: class {}, redis:{createClient(){throw Error('Redis unexpectedly initialized');}},
   };
   const module = {exports:{}};
   const requireFake = name => {if (!(name in modules)) throw Error('Unexpected dependency'); return modules[name];};
-  const sandbox = {require:requireFake,module,Buffer,console,process:{env:{GITHUB_WEBHOOK_SECRET:secret}},fetch(){throw Error('network forbidden');}};
+  const sandbox = {require:requireFake,module,Buffer,console,process:{env:{GITHUB_WEBHOOK_SECRET:secret}},fetch:fetchImpl};
   vm.runInNewContext(readFileSync(__dirname+'/app.js','utf8'),sandbox,{filename:'app.js'});
-  return {handlers,calls};
+  return {handlers,calls,sdkOptions};
 }
 function request(secret, mutate = false, repo = 'issue-whisperer') {
   const body = {action:'opened',repository:{owner:{login:'ivan09069'},name:repo},issue:{number:1,title:'Fixture issue',body:'Fixture body'}};
@@ -52,4 +53,38 @@ test('concurrent duplicate delivery cannot post two comments', async () => {
   const {handlers,calls}=load('fixture-secret');const a=response(),b=response();
   await Promise.all([handlers['/webhook'](request('fixture-secret'),a),handlers['/webhook'](request('fixture-secret'),b)]);
   assert.equal(calls.comments,1);assert.deepEqual([a.code,b.code].sort(),[200,409]);
+});
+
+test('real SDK preserves Groq request shape, error handling and blocks redirects', async () => {
+  const http = require('node:http');
+  const OpenAI = require('openai');
+  const {sdkOptions} = load('fixture-secret', globalThis.fetch);
+  assert.equal(sdkOptions.baseURL,'https://api.groq.com/openai/v1');
+  let mode='success', redirected=0, observed;
+  const server=http.createServer((req,res)=>{
+    if(req.url==='/redirect-target'){redirected++;res.end('unexpected');return;}
+    let body='';req.on('data',chunk=>body+=chunk);
+    req.on('end',()=>{
+      observed={url:req.url,auth:req.headers.authorization,body:JSON.parse(body)};
+      res.setHeader('Content-Type','application/json');
+      if(mode==='error'){res.statusCode=429;res.setHeader('Retry-After','1');res.end(JSON.stringify({error:{message:'synthetic rate limit',type:'rate_limit_error'}}));return;}
+      if(mode==='redirect'){res.statusCode=307;res.setHeader('Location','/redirect-target');res.end('{}');return;}
+      res.end(JSON.stringify({id:'fixture',object:'chat.completion',created:1,model:'fixture',choices:[{index:0,message:{role:'assistant',content:'{"label":"bug","dupe":"None","draft":"fixture"}'},finish_reason:'stop'}]}));
+    });
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  try{
+    const client=new OpenAI({...sdkOptions,apiKey:'synthetic-test-key',baseURL:'http://127.0.0.1:'+server.address().port+'/openai/v1',maxRetries:0,timeout:5000});
+    const payload={model:'fixture',messages:[{role:'user',content:'fixture'}],response_format:{type:'json_object'},max_tokens:200,temperature:0.1};
+    const result=await client.chat.completions.create(payload);
+    assert.equal(JSON.parse(result.choices[0].message.content).label,'bug');
+    assert.equal(observed.url,'/openai/v1/chat/completions');
+    assert.equal(observed.auth,'Bearer synthetic-test-key');
+    assert.deepEqual(observed.body,payload);
+    mode='error';
+    await assert.rejects(client.chat.completions.create(payload),err=>err.status===429&&typeof err.message==='string'&&err.message.includes('synthetic rate limit')&&err.headers.get('retry-after')==='1');
+    mode='redirect';
+    await assert.rejects(client.chat.completions.create(payload),err=>typeof err.message==='string');
+    assert.equal(redirected,0);
+  }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
