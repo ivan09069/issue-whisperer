@@ -88,3 +88,61 @@ test('real SDK preserves Groq request shape, error handling and blocks redirects
     assert.equal(redirected,0);
   }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
+
+test('Express trust proxy and parsing regressions on the installed runtime', async () => {
+  const express = require('express');
+  const app = express();
+  app.set('trust proxy', false);
+  app.set('query parser', 'extended');
+  app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
+  app.all('/check', (req, res) => res.json({
+    ip: req.ip, ips: req.ips, body: req.body, query: req.query
+  }));
+  app.use((err, req, res, next) => {
+    res.status(err.status || 500).json({ error: err.type || 'unexpected' });
+  });
+  const server = await new Promise((resolve, reject) => {
+    const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+    listener.once('error', reject);
+  });
+  const url = 'http://127.0.0.1:' + server.address().port + '/check';
+  try {
+    let response = await fetch(url + '?a[b]=x&a[c]=y', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': '203.0.113.7' },
+      body: JSON.stringify({ n: 3 }),
+      signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(response.status, 200);
+    let result = await response.json();
+    assert.equal(result.ip, '127.0.0.1');
+    assert.deepEqual(result.ips, []);
+    assert.deepEqual(result.body, { n: 3 });
+    assert.deepEqual(result.query, { a: { b: 'x', c: 'y' } });
+
+    app.set('trust proxy', 'loopback');
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Forwarded-For': '203.0.113.7' },
+      body: 'a[b]=x&n=3',
+      signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(response.status, 200);
+    result = await response.json();
+    assert.equal(result.ip, '203.0.113.7');
+    assert.deepEqual(result.body, { a: { b: 'x' }, n: '3' });
+
+    response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{bad',
+      signal: AbortSignal.timeout(5000)
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, 'entity.parse.failed');
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
