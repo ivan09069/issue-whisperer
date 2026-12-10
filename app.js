@@ -59,7 +59,8 @@ app.use((err, req, res, next) => {
 // Groq client
 const groq = new OpenAI({
   apiKey: CONFIG.groqKey,
-  baseURL: 'https://api.groq.com/openai/v1'
+  baseURL: 'https://api.groq.com/openai/v1',
+  fetch: (url, init = {}) => globalThis.fetch(url, { ...init, redirect: 'error' })
 });
 
 // GitHub client
